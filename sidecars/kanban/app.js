@@ -217,7 +217,6 @@
 
     const scroll = {};
     document.querySelectorAll('.col-body').forEach((el) => { scroll[el.dataset.col] = el.scrollTop; });
-    $('#count').textContent = tasks.length + ' 个任务';
     const src = $('#source');
     src.hidden = data.source === 'ls';
     src.textContent = data.source === 'ls' ? '' : (data.source === 'db' ? '离线数据（未连接语言服务）' : '无法读取会话');
@@ -241,7 +240,7 @@
 
   function renderWidths() {
     if (!WIDTHS.some(([k]) => k === ui.width)) ui.width = 'medium';
-    $('#board').dataset.width = ui.width;
+    $('#root').dataset.width = ui.width;
     $('#widths').replaceChildren(...WIDTHS.map(([key, label, w]) => {
       const x = (14 - w) / 2;
       return h('button', { role: 'radio', 'aria-checked': String(ui.width === key), title: label, 'aria-label': label,
