@@ -9,13 +9,6 @@
   ];
   const WIDTHS = [['narrow', '窄', 4], ['medium', '中', 7], ['wide', '宽', 10]];
   const RANGES = [[1, '1 天'], [7, '7 天'], [30, '30 天'], [0, '全部']];
-  const FILTERS = [
-    { key: 'agent', label: 'Agent', get: (t) => (t.model ? [t.model] : []) },
-    { key: 'tag', label: '标签', get: (t) => t.tags },
-    { key: 'project', label: '项目', get: (t) => (t.project ? [t.project] : []) },
-    { key: 'workspace', label: '工作区', get: (t) => (t.workspace ? [t.workspace] : []) },
-  ];
-
   const ICONS = {
     input: '<svg width="13" height="13" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
     running: '<svg class="spin" width="13" height="13" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="1.5"/><path d="M7 1.8a5.2 5.2 0 0 1 5.2 5.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
@@ -42,8 +35,6 @@
     range: store.get('range', 7),
     collapsed: new Set(store.get('collapsed', [])),
     width: store.get('width', 'medium'),
-    sel: Object.fromEntries(FILTERS.map((f) => [f.key, new Set(store.get('f.' + f.key, []))])),
-    open: null,
   };
   let data = { tasks: [], now: Date.now(), source: 'ls' };
   let lastKey = '';
@@ -96,23 +87,12 @@
     const cutoff = ui.range ? data.now - ui.range * 86400000 : 0;
     return data.tasks.filter((t) => {
       if (t.status === 'done' && cutoff && t.updateTime < cutoff) return false;
-      for (const f of FILTERS) {
-        const sel = ui.sel[f.key];
-        if (sel.size && !f.get(t).some((v) => sel.has(v))) return false;
-      }
       if (q) {
         const hay = [t.title, t.project, t.workspace, t.model, t.tags.join(' ')].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }
-
-  function facet(f) {
-    const m = new Map();
-    for (const t of data.tasks) for (const v of f.get(t)) m.set(v, (m.get(v) || 0) + 1);
-    for (const v of ui.sel[f.key]) if (!m.has(v)) m.set(v, 0);
-    return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }
 
   // ---- 动作 ----
@@ -229,30 +209,6 @@
     return h('section', { class: 'col' + (collapsed ? ' collapsed' : ''), 'data-key': col.key }, head, body);
   }
 
-  function renderFilters() {
-    const box = $('#filters');
-    box.replaceChildren(...FILTERS.map((f) => {
-      const sel = ui.sel[f.key];
-      const wrap = h('div', { class: 'fwrap' });
-      const btn = h('button', { class: 'fbtn' + (sel.size ? ' active' : '') + (ui.open === f.key ? ' open' : ''), onclick: (e) => {
-        e.stopPropagation(); ui.open = ui.open === f.key ? null : f.key; renderFilters();
-      } }, f.label, sel.size ? h('span', { class: 'n' }, String(sel.size)) : null, h('span', { class: 'caret' }, '▾'));
-      wrap.append(btn);
-      if (ui.open === f.key) {
-        const opts = facet(f);
-        const pop = h('div', { class: 'pop', onclick: (e) => e.stopPropagation() },
-          opts.length ? opts.map(([v, n]) => h('button', { class: 'opt' + (sel.has(v) ? ' on' : ''), onclick: () => {
-            if (sel.has(v)) sel.delete(v); else sel.add(v);
-            store.set('f.' + f.key, [...sel]); renderFilters(); render(true);
-          } }, h('span', { class: 'box' }, sel.has(v) ? '✓' : ''), h('span', { class: 'lbl', title: v }, v), h('span', { class: 'num' }, String(n))))
-            : h('div', { class: 'none' }, '暂无可选项'),
-          sel.size ? h('button', { class: 'clear', onclick: () => { sel.clear(); store.set('f.' + f.key, []); renderFilters(); render(true); } }, '清除') : null);
-        wrap.append(pop);
-      }
-      return wrap;
-    }));
-  }
-
   function render(force) {
     const tasks = visibleTasks();
     const key = JSON.stringify([tasks.map((t) => [t.id, t.status, t.title, t.updateTime, t.error, t.model, Math.floor(data.now / 60000)]), [...ui.collapsed], ui.range]);
@@ -278,7 +234,6 @@
       if (!res.ok) throw new Error('HTTP ' + res.status);
       data = await res.json();
       render(false);
-      if (!ui.open) renderFilters();
     } catch (err) {
       console.error('[kanban] poll failed', err);
     }
@@ -295,12 +250,10 @@
     }));
   }
 
-  document.addEventListener('click', () => { if (ui.open) { ui.open = null; renderFilters(); } });
   $('#search').addEventListener('input', (e) => { ui.q = e.target.value; render(true); });
   document.addEventListener('visibilitychange', poll);
 
   renderWidths();
-  renderFilters();
   render(true);
   poll();
   setInterval(poll, 3000);
