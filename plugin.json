@@ -1,0 +1,7 @@
+{
+  "name": "agy-kanban",
+  "displayName": "任务看板",
+  "description": "按「待输入 / 运行中 / 待查看 / 已完成」四列展示所有 Antigravity 会话的任务看板。",
+  "logo": "assets/logo.svg",
+  "version": "0.1.0"
+}

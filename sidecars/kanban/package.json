@@ -1,0 +1,6 @@
+{
+  "name": "agy_kanban",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Task kanban sidecar for Antigravity"
+}
