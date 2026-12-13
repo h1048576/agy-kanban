@@ -242,6 +242,8 @@ async function hubPages() {
 
 const expression = `(${pageScript.toString()})(${JSON.stringify({ version: SCRIPT_VERSION, sidecarId: SIDECAR_ID, title: '任务' })})`;
 export const navExpression = () => expression;
+const syncExpression = `window.__agyKanbanNav?.version === ${JSON.stringify(SCRIPT_VERSION)} && (window.__agyKanbanNav.sync(), 'synced')`;
+let injected = new Set();
 
 // 在宿主中打开会话; 无法使用调试端口时返回 false, 由调用方回退。
 export async function openInHost(id) {
@@ -273,14 +275,19 @@ export async function injectOnce() {
     report(err.message + ', 跳过');
     return [];
   }
-  const results = [];
-  for (const t of pages) {
+  // 已注入的窗口每轮只发送短调用。页面重载丢失脚本时立即恢复。
+  const current = new Set();
+  const results = await Promise.all(pages.map(async ({ webSocketDebuggerUrl: url }) => {
     try {
-      results.push(await evaluate(t.webSocketDebuggerUrl, expression));
+      const synced = injected.has(url) && await evaluate(url, syncExpression);
+      const result = synced || await evaluate(url, expression);
+      current.add(url);
+      return result;
     } catch (err) {
-      results.push('error: ' + (err?.message || err));
+      return 'error: ' + (err?.message || err);
     }
-  }
+  }));
+  injected = current;
   report(results.length ? results.map((r) => (r === 'synced' ? 'injected' : r)).join(', ') : '没有 Hub 页面');
   return results;
 }

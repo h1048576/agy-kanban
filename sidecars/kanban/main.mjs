@@ -22,7 +22,7 @@ for (const [route, [file, type]] of Object.entries(STATIC)) {
   app.api(route, () => new Response(readFileSync(join(__dirname, file), 'utf-8'), { contentType: type, headers: { 'Cache-Control': 'no-store' } }), 'GET');
 }
 
-app.api('/api/tasks', () => snapshot(), 'GET');
+app.api('/api/tasks', (data) => snapshot(data?.version), 'GET');
 
 app.api('/api/seen', (data) => {
   const ids = Array.isArray(data.ids) ? data.ids : [];

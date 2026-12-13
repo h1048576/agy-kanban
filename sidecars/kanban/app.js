@@ -40,6 +40,7 @@
   let data = { tasks: [], now: Date.now(), source: 'ls' };
   const columns = new Map();
   let revision = 0;
+  let nextTime = Infinity;
   let pendingSeen = 0;
   const archiving = new Set();
 
@@ -66,6 +67,8 @@
   // ---- 格式化 ----
   function ago(ts) {
     const s = Math.max(0, (data.now - ts) / 1000);
+    const unit = s < 3600 ? 60 : s < 86400 ? 3600 : 86400;
+    nextTime = Math.min(nextTime, ts + (Math.floor(s / unit) + 1) * unit * 1000);
     if (s < 60) return '刚刚';
     if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
     if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
@@ -85,6 +88,7 @@
     const cutoff = ui.range ? data.now - ui.range * 86400000 : 0;
     for (const t of data.tasks) {
       if (archiving.has(t.id) || (t.status === 'done' && t.updateTime < cutoff)) continue;
+      if (t.status === 'done' && ui.range) nextTime = Math.min(nextTime, t.updateTime + ui.range * 86400000 + 1);
       if (q) {
         t.searchText ??= [t.title, t.project, t.workspace, t.model, ...t.tags].join(' ').toLowerCase();
         if (!t.searchText.includes(q)) continue;
@@ -97,6 +101,7 @@
   // ---- 动作 ----
   async function markSeen(body) {
     pendingSeen++;
+    data.version = null;
     // 避免修改折叠列中缓存的卡片数据。
     data.tasks = data.tasks.map(t => t.status === 'review' && (body.all || body.ids.includes(t.id))
       ? { ...t, status: 'done', error: '' } : t);
@@ -126,6 +131,7 @@
     try {
       const res = await api('/api/archive', { method: 'POST', body: JSON.stringify({ id: t.id }) });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || ('HTTP ' + res.status));
+      data.version = null;
       data.tasks = data.tasks.filter((x) => x.id !== t.id);
     } catch (err) {
       toast('归档失败：' + (err && err.message ? err.message : err));
@@ -264,6 +270,7 @@
   }
 
   function render() {
+    nextTime = Infinity;
     const src = $('#source');
     const message = data.source === 'ls' ? '' : (data.source === 'db' ? '离线数据' : '无法读取会话');
     if (src.textContent !== message) {
@@ -283,11 +290,33 @@
     polling = true;
     const version = revision;
     try {
-      const res = await api('/api/tasks');
+      const res = await api(data.version ? '/api/tasks?version=' + encodeURIComponent(data.version) : '/api/tasks');
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const next = await res.json();
       if (pendingSeen || version !== revision) return;
-      data = next;
+      if (next.changes) {
+        const refresh = next.now >= nextTime || next.now < data.now ||
+          next.source !== data.source || next.sourceError !== data.sourceError;
+        let renderNeeded = refresh;
+        for (const [i, task] of next.changes) {
+          const old = data.tasks[i];
+          data.tasks[i] = task;
+          if (renderNeeded) continue;
+          if (task.id !== old.id || task.status !== old.status || task.updateTime !== old.updateTime || !sameCard(old, task)) {
+            renderNeeded = true;
+          } else if (!ui.collapsed.has(task.status)) {
+            // 仅耗时变化时直接更新对应卡片，保留其它卡片和搜索缓存。
+            task.searchText = old.searchText;
+            const meta = columns.get(task.status).cards.get(task.id)?.meta;
+            const duration = dur(task.durationMs);
+            if (meta && meta.firstChild.textContent !== duration) meta.firstChild.textContent = duration;
+          }
+        }
+        data = { ...next, tasks: data.tasks };
+        if (!renderNeeded) return;
+      } else {
+        data = next;
+      }
       render();
     } catch (err) {
       data.source = 'none';

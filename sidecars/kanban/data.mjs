@@ -4,8 +4,9 @@
  * 会话列表来自 LS 的 ConversationService; LS 不可用时回退读取
  * conversation_summaries.db。transcript 末尾用来补充模型 / 错误 / 待输入信息。
  */
-import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -93,7 +94,7 @@ let lastSnapshotIds = {};
 
 // ---------- 项目配置 ----------
 
-let projectCache = { at: 0, map: new Map() };
+let projectCache = { at: 0, map: new Map(), files: new Map() };
 
 function uriToName(uri) {
   if (typeof uri !== 'string' || !uri) return '';
@@ -103,23 +104,35 @@ function uriToName(uri) {
   return basename(p);
 }
 
-function loadProjects() {
+async function loadProjects() {
   const now = Date.now();
   if (now - projectCache.at < 10_000) return projectCache.map;
   const map = new Map();
+  const files = new Map();
   const dir = join(home, '.gemini', 'config', 'projects');
   try {
-    for (const f of readdirSync(dir)) {
-      if (!f.endsWith('.json')) continue;
-      try {
-        const j = JSON.parse(readFileSync(join(dir, f), 'utf-8'));
-        const res = j?.projectResources?.resources?.[0];
-        const uri = res?.folderUri || res?.gitFolder?.folderUri || '';
-        map.set(j.id || f.slice(0, -5), { name: j.name || '', workspace: uriToName(uri) });
-      } catch { /* 跳过损坏的配置 */ }
+    const names = (await readdir(dir)).filter(f => f.endsWith('.json'));
+    for (let i = 0; i < names.length; i += 8) {
+      const entries = await Promise.all(names.slice(i, i + 8).map(async f => {
+        try {
+          const path = join(dir, f);
+          const { mtimeMs, size } = await stat(path);
+          const hit = projectCache.files.get(f);
+          if (hit && hit.mtimeMs === mtimeMs && hit.size === size) return hit;
+          const j = JSON.parse(await readFile(path, 'utf-8'));
+          const res = j?.projectResources?.resources?.[0];
+          const uri = res?.folderUri || res?.gitFolder?.folderUri || '';
+          return { f, mtimeMs, size, id: j.id || f.slice(0, -5), name: j.name || '', workspace: uriToName(uri) };
+        } catch { return null; }
+      }));
+      for (const entry of entries) {
+        if (!entry) continue;
+        files.set(entry.f, entry);
+        map.set(entry.id, entry);
+      }
     }
   } catch { /* 目录不存在 */ }
-  projectCache = { at: now, map };
+  projectCache = { at: now, map, files };
   return map;
 }
 
@@ -206,7 +219,7 @@ async function listFromDb() {
   }
 }
 
-let listCache = { at: 0, source: '', error: '', list: [], pending: null };
+let listCache = { at: 0, source: '', error: '', list: [], sorted: [], pending: null };
 
 async function getList() {
   const now = Date.now();
@@ -229,7 +242,8 @@ async function getList() {
         source = 'none';
       }
     }
-    listCache = { at: Date.now(), source, error, list, pending: null };
+    const sorted = [...list].sort((a, b) => b.updateTime - a.updateTime);
+    listCache = { at: Date.now(), source, error, list, sorted, pending: null };
     return listCache;
   })();
   return listCache.pending;
@@ -256,12 +270,7 @@ async function readTail(path, conversation, now) {
     } else {
       const file = await open(path, 'r');
       try {
-        const len = Math.min(st.size, TAIL_BYTES);
-        const buf = Buffer.allocUnsafe(len);
-        const { bytesRead } = await file.read(buf, 0, len, st.size - len);
-        const lines = buf.toString('utf8', 0, bytesRead).split('\n');
-        if (st.size > len) lines[0] = '';
-        info = analyze(lines);
+        info = await analyze(file, st.size);
       } finally {
         await file.close();
       }
@@ -275,20 +284,42 @@ async function readTail(path, conversation, now) {
   return info;
 }
 
-function analyze(lines) {
+async function analyze(file, size) {
   let model = '';
   let lastUserAt = 0;
   let last = null;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line) continue;
-    let j;
-    try { j = JSON.parse(line); } catch { continue; }
-    if (!j) continue;
-    if (!model && j.model) model = j.model;
-    if (!lastUserAt && j.type === 'USER_INPUT') lastUserAt = Date.parse(j.created_at) || lastUserAt;
-    if (!last && !NOISE_TYPES.has(j.type)) last = j;
-    if (last && model && lastUserAt) break;
+  // 先读末尾 16 KiB。信息不全时才读剩余范围，按字节拼接跨块的行。
+  const start = Math.max(0, size - TAIL_BYTES);
+  let end = size;
+  let partial = Buffer.alloc(0);
+  while (end > start && !(last && model && lastUserAt)) {
+    const length = end === size ? Math.min(size, 16 * 1024) : end - start;
+    end -= length;
+    const buf = Buffer.allocUnsafe(length + partial.length);
+    const { bytesRead } = await file.read(buf, 0, length, end);
+    if (bytesRead !== length) throw new Error('日志读取期间发生变化');
+    partial.copy(buf, length);
+    let right = buf.length;
+    while (right > 0) {
+      const newline = buf.lastIndexOf(10, right - 1);
+      if (newline < 0 && end > 0) {
+        partial = buf.subarray(0, right);
+        break;
+      }
+      const line = buf.toString('utf8', newline + 1, right);
+      right = newline;
+      if (!line) continue;
+      // 已确定最后一步时，跳过无关的大段工具输出。保留可能含转义字段名的行。
+      if (last && (model || !line.includes('"model"')) &&
+          (lastUserAt || !line.includes('"USER_INPUT"')) && !line.includes('\\u')) continue;
+      let j;
+      try { j = JSON.parse(line); } catch { continue; }
+      if (!j) continue;
+      if (!model && j.model) model = j.model;
+      if (!lastUserAt && j.type === 'USER_INPUT') lastUserAt = Date.parse(j.created_at) || lastUserAt;
+      if (!last && !NOISE_TYPES.has(j.type)) last = j;
+      if (last && model && lastUserAt) break;
+    }
   }
   let error = '';
   let needsInput = false;
@@ -327,12 +358,11 @@ function splitModel(raw) {
   return m ? { model: raw.slice(0, m.index), effort: m[1].toLowerCase() } : { model: raw || '', effort: '' };
 }
 
-export async function snapshot() {
+async function buildSnapshot() {
   const s = loadState();
-  const { source, error, list } = await getList();
-  const projects = loadProjects();
-  const sorted = [...list].sort((a, b) => b.updateTime - a.updateTime);
-  const details = await enrichList(sorted);
+  const projectsPending = loadProjects();
+  const { source, error, sorted } = await getList();
+  const [details, projects] = await Promise.all([enrichList(sorted), projectsPending]);
   const now = Date.now();
   const ids = { review: [] };
 
@@ -369,11 +399,48 @@ export async function snapshot() {
   return { source, sourceError: error, now, tasks };
 }
 
+function sameTask(a, b) {
+  return a.id === b.id && a.updateTime === b.updateTime && a.durationMs === b.durationMs &&
+    a.status === b.status && a.title === b.title && a.project === b.project &&
+    a.workspace === b.workspace && a.model === b.model && a.effort === b.effort &&
+    a.error === b.error && a.tags.length === b.tags.length && a.tags.every((tag, i) => tag === b.tags[i]);
+}
+
+let previous;
+let pendingSnapshot;
+
+// 多个窗格同时轮询只做一次日志读取。仅在客户端持有上一版完整列表时按位置更新。
+async function refresh() {
+  const full = await buildSnapshot();
+  const from = previous?.version;
+  const changes = [];
+  const { tasks } = full;
+  const sameLength = previous?.tasks.length === tasks.length;
+  if (sameLength) {
+    for (let i = 0; i < tasks.length; i++) {
+      if (!sameTask(previous.tasks[i], tasks[i])) changes.push([i, tasks[i]]);
+    }
+  }
+  full.version = sameLength && !changes.length ? from : randomUUID();
+  previous = full;
+  const delta = sameLength && changes.length <= tasks.length / 2
+    ? { version: full.version, source: full.source, sourceError: full.sourceError, now: full.now, changes }
+    : null;
+  return { full, from, delta };
+}
+
+export async function snapshot(version) {
+  pendingSnapshot ??= refresh().finally(() => { pendingSnapshot = null; });
+  const { full, from, delta } = await pendingSnapshot;
+  return delta && version === from ? delta : full;
+}
+
 export async function archive(id) {
   if (typeof id !== 'string' || !ID_RE.test(id)) throw new Error('无效的会话 ID');
   await callLS('UpdateConversation', { conversationId: id, annotations: { archived: true } });
   if (listCache.pending) await listCache.pending;
   listCache.list = listCache.list.filter((c) => c.id !== id);
+  listCache.sorted = listCache.sorted.filter((c) => c.id !== id);
   listCache.at = 0;
 }
 
