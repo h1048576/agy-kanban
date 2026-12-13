@@ -4,7 +4,8 @@
  * 会话列表来自 LS 的 ConversationService; LS 不可用时回退读取
  * conversation_summaries.db。transcript 末尾用来补充模型 / 错误 / 待输入信息。
  */
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -238,40 +239,56 @@ async function getList() {
 
 const transcriptCache = new Map();
 
-function readTail(path) {
-  let fd;
+async function readTail(path, conversation, now) {
+  const hit = transcriptCache.get(path);
+  const { updateTime, runState } = conversation;
+  // 空闲历史的时间戳未变时降低检查频率。活跃、刚结束和等待输入的会话每轮检查。
+  if (hit && runState === 'RUN_STATE_IDLE' && hit.runState === runState &&
+      hit.updateTime === updateTime && now - updateTime > 60_000 &&
+      !hit.info?.needsInput && now - hit.checkedAt < 30_000) return hit.info;
+
+  let info = null;
+  let st;
   try {
-    const st = statSync(path);
-    const hit = transcriptCache.get(path);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.info;
-    fd = openSync(path, 'r');
-    const len = Math.min(st.size, TAIL_BYTES);
-    const buf = Buffer.alloc(len);
-    readSync(fd, buf, 0, len, st.size - len);
-    let lines = buf.toString('utf-8').split('\n');
-    if (st.size > len) lines = lines.slice(1);
-    const info = analyze(lines);
-    transcriptCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, info });
-    if (transcriptCache.size > 600) transcriptCache.delete(transcriptCache.keys().next().value);
-    return info;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
+    st = await stat(path);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      info = hit.info;
+    } else {
+      const file = await open(path, 'r');
+      try {
+        const len = Math.min(st.size, TAIL_BYTES);
+        const buf = Buffer.allocUnsafe(len);
+        const { bytesRead } = await file.read(buf, 0, len, st.size - len);
+        const lines = buf.toString('utf8', 0, bytesRead).split('\n');
+        if (st.size > len) lines[0] = '';
+        info = analyze(lines);
+      } finally {
+        await file.close();
+      }
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') return null;
+    st = null;
   }
+  transcriptCache.set(path, { checkedAt: now, updateTime, runState, mtimeMs: st?.mtimeMs, size: st?.size, info });
+  if (transcriptCache.size > 600) transcriptCache.delete(transcriptCache.keys().next().value);
+  return info;
 }
 
 function analyze(lines) {
   let model = '';
   let lastUserAt = 0;
   let last = null;
-  for (const line of lines) {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
     if (!line) continue;
     let j;
     try { j = JSON.parse(line); } catch { continue; }
-    if (j.model) model = j.model;
-    if (j.type === 'USER_INPUT') lastUserAt = Date.parse(j.created_at) || lastUserAt;
-    if (!NOISE_TYPES.has(j.type)) last = j;
+    if (!j) continue;
+    if (!model && j.model) model = j.model;
+    if (!lastUserAt && j.type === 'USER_INPUT') lastUserAt = Date.parse(j.created_at) || lastUserAt;
+    if (!last && !NOISE_TYPES.has(j.type)) last = j;
+    if (last && model && lastUserAt) break;
   }
   let error = '';
   let needsInput = false;
@@ -285,9 +302,22 @@ function analyze(lines) {
   return { model, lastUserAt, error, needsInput };
 }
 
-function enrich(id) {
-  if (!ID_RE.test(id)) return null;
-  return readTail(join(appDataDir(), 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'));
+async function enrichList(sorted) {
+  const now = Date.now();
+  const root = join(appDataDir(), 'brain');
+  const info = new Array(Math.min(MAX_ENRICH, sorted.length));
+  let next = 0;
+  async function worker() {
+    while (next < info.length) {
+      const i = next++;
+      const c = sorted[i];
+      if (!ID_RE.test(c.id)) continue;
+      const path = join(root, c.id, '.system_generated', 'logs', 'transcript.jsonl');
+      info[i] = await readTail(path, c, now);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, info.length) }, worker));
+  return info;
 }
 
 // ---------- 快照 ----------
@@ -301,12 +331,13 @@ export async function snapshot() {
   const s = loadState();
   const { source, error, list } = await getList();
   const projects = loadProjects();
-  const now = Date.now();
   const sorted = [...list].sort((a, b) => b.updateTime - a.updateTime);
+  const details = await enrichList(sorted);
+  const now = Date.now();
   const ids = { review: [] };
 
   const tasks = sorted.map((c, i) => {
-    const info = i < MAX_ENRICH ? enrich(c.id) : null;
+    const info = details[i];
     const project = projects.get(c.projectId);
     const running = c.runState === 'RUN_STATE_RUNNING' || c.runState === 'RUN_STATE_CANCELLING';
     const seenAt = Math.max(s.seen[c.id] || 0, s.baseline);
@@ -341,6 +372,7 @@ export async function snapshot() {
 export async function archive(id) {
   if (typeof id !== 'string' || !ID_RE.test(id)) throw new Error('无效的会话 ID');
   await callLS('UpdateConversation', { conversationId: id, annotations: { archived: true } });
+  if (listCache.pending) await listCache.pending;
   listCache.list = listCache.list.filter((c) => c.id !== id);
   listCache.at = 0;
 }

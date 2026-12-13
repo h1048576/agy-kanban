@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const SIDECAR_ID = 'agy-kanban/kanban';
-const SCRIPT_VERSION = '3';
+const SCRIPT_VERSION = '4';
 const TICK_MS = 4000;
 const HUB_URL_RE = /^https?:\/\/(127\.0\.0\.1|localhost):\d+\//;
 const ID_RE = /^[0-9a-f-]{8,}$/i;
@@ -136,7 +136,23 @@ function pageScript(cfg) {
     queued = true;
     requestAnimationFrame(() => { queued = false; sync(); });
   };
-  const observer = new MutationObserver(schedule);
+  // 聊天正文流式输出也会触发 body 变更，只在路由或侧栏发生变化时同步。
+  let pathname = location.pathname;
+  const observer = new MutationObserver((records) => {
+    if (queued) return;
+    if (pathname !== location.pathname) {
+      pathname = location.pathname;
+      schedule();
+      return;
+    }
+    const selector = '[data-testid="sidebar-navigation-items"],[data-testid="plugins-section"]';
+    for (const record of records) {
+      if (record.target.closest?.(selector)) return schedule();
+      for (const node of record.addedNodes) {
+        if (node.nodeType === 1 && (node.matches(selector) || node.querySelector(selector))) return schedule();
+      }
+    }
+  });
   observer.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('popstate', schedule);
 

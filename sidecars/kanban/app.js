@@ -10,9 +10,10 @@
   const WIDTHS = [['narrow', '窄', 4], ['medium', '中', 7], ['wide', '宽', 10]];
   const RANGES = [[1, '1 天'], [7, '7 天'], [30, '30 天'], [0, '全部']];
   const ICONS = {
-    input: '<svg width="13" height="13" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
-    running: '<svg class="spin" width="13" height="13" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="1.5"/><path d="M7 1.8a5.2 5.2 0 0 1 5.2 5.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-    review: '<svg width="13" height="13" viewBox="0 0 14 14"><circle cx="7" cy="7" r="3" fill="currentColor"/></svg>',
+    input: '<svg viewBox="0 0 16 16"><path d="M3 2.5h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7l-4 2.5v-2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z"/><path d="M5.5 7h5"/></svg>',
+    running: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25"/><path d="M6.6 5.3 11 8l-4.4 2.7Z" fill="currentColor" stroke="none"/></svg>',
+    review: '<svg viewBox="0 0 16 16"><path d="M1 8Q8-2 15 8 8 18 1 8Z"/><circle cx="8" cy="8" r="2.2"/></svg>',
+    folder: '<svg viewBox="0 0 16 16"><path d="M1.5 12.5V3.3h5L8 5h6.5v7.5Z M2 12.5 4 7h10.5"/></svg>',
     done: '<svg width="13" height="13" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4.6 7.2l1.7 1.7 3.2-3.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     collapse: '<svg width="12" height="12" viewBox="0 0 14 14"><path d="M5 2.5L1.5 7 5 11.5M9 2.5L12.5 7 9 11.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     check: '<svg width="13" height="13" viewBox="0 0 14 14"><path d="M3 7.4l2.6 2.6L11 4.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -22,7 +23,7 @@
     external: '<svg width="10" height="10" viewBox="0 0 12 12"><path d="M4.5 2.5h5v5M9.5 2.5L3 9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     bot: '<svg width="10" height="10" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.6" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="6" cy="6" r="1.6" fill="currentColor"/></svg>',
   };
-  const STATUS_COLOR = { input: 'var(--k-amber)', running: 'var(--k-blue)', review: 'var(--k-green)', done: 'var(--k-green)' };
+  const STATUS_COLOR = { input: 'var(--k-amber)', running: 'var(--k-blue)', review: 'var(--k-purple)', done: 'var(--k-green)' };
 
   // ---- 本地偏好 ----
   const store = {
@@ -37,7 +38,10 @@
     width: store.get('width', 'medium'),
   };
   let data = { tasks: [], now: Date.now(), source: 'ls' };
-  let lastKey = '';
+  const columns = new Map();
+  let revision = 0;
+  let pendingSeen = 0;
+  const archiving = new Set();
 
   const $ = (s) => document.querySelector(s);
 
@@ -75,38 +79,33 @@
     const hh = Math.floor(m / 60);
     return hh + 'h' + (m % 60 ? (m % 60) + 'm' : '');
   }
-  function hue(name) {
-    let x = 0;
-    for (const c of name) x = (x * 31 + c.codePointAt(0)) >>> 0;
-    return x % 360;
-  }
-
-  // ---- 过滤 ----
-  function visibleTasks() {
+  function groupedTasks() {
+    const groups = new Map(COLUMNS.map(({ key }) => [key, []]));
     const q = ui.q.trim().toLowerCase();
     const cutoff = ui.range ? data.now - ui.range * 86400000 : 0;
-    return data.tasks.filter((t) => {
-      if (t.status === 'done' && cutoff && t.updateTime < cutoff) return false;
+    for (const t of data.tasks) {
+      if (archiving.has(t.id) || (t.status === 'done' && t.updateTime < cutoff)) continue;
       if (q) {
-        const hay = [t.title, t.project, t.workspace, t.model, t.tags.join(' ')].join(' ').toLowerCase();
-        if (!hay.includes(q)) return false;
+        t.searchText ??= [t.title, t.project, t.workspace, t.model, ...t.tags].join(' ').toLowerCase();
+        if (!t.searchText.includes(q)) continue;
       }
-      return true;
-    });
+      groups.get(t.status).push(t);
+    }
+    return groups;
   }
 
   // ---- 动作 ----
   async function markSeen(body) {
-    // 先乐观更新, 避免等待下一次轮询。
-    for (const t of data.tasks) {
-      if (body.all ? t.status === 'review' : (body.ids || []).includes(t.id)) {
-        if (t.status === 'review') { t.status = 'done'; t.error = ''; }
-      }
-    }
-    render(true);
+    pendingSeen++;
+    // 避免修改折叠列中缓存的卡片数据。
+    data.tasks = data.tasks.map(t => t.status === 'review' && (body.all || body.ids.includes(t.id))
+      ? { ...t, status: 'done', error: '' } : t);
+    render();
     try {
-      await api('/api/seen', { method: 'POST', body: JSON.stringify(body) });
-    } catch { /* 下一次轮询会校正 */ }
+      const res = await api('/api/seen', { method: 'POST', body: JSON.stringify(body) });
+      if (!res.ok) throw new Error();
+    } catch { toast('标记已查看失败'); }
+    finally { pendingSeen--; revision++; }
   }
 
   async function openTask(t) {
@@ -122,16 +121,18 @@
   }
 
   async function archiveTask(t) {
-    const before = data.tasks;
-    data.tasks = data.tasks.filter((x) => x.id !== t.id);
-    render(true);
+    archiving.add(t.id);
+    render();
     try {
       const res = await api('/api/archive', { method: 'POST', body: JSON.stringify({ id: t.id }) });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || ('HTTP ' + res.status));
+      data.tasks = data.tasks.filter((x) => x.id !== t.id);
     } catch (err) {
-      data.tasks = before;
-      render(true);
       toast('归档失败：' + (err && err.message ? err.message : err));
+    } finally {
+      revision++;
+      archiving.delete(t.id);
+      render();
     }
   }
 
@@ -147,15 +148,11 @@
 
   // ---- 渲染 ----
   function renderCard(t) {
-    const showWs = t.workspace && t.workspace !== t.project;
-    const crumb = h('div', { class: 'crumb' },
-      t.project || t.workspace
-        ? h('span', { class: 'pi', style: 'background:hsl(' + hue(t.project || t.workspace) + ' 45% 42%)' }, (t.project || t.workspace).slice(0, 1).toUpperCase())
-        : null,
-      h('span', { class: 'tx' }, t.project || t.workspace || '未分组'),
-      showWs ? [h('span', { class: 'sep' }, '›'), h('span', { class: 'tx' }, t.workspace)] : null);
+    const project = t.project || t.workspace || '未分组';
+    const path = t.project && t.workspace && t.workspace !== t.project ? project + ' / ' + t.workspace : project;
+    const crumb = h('div', { class: 'crumb', title: path },
+      h('span', { html: ICONS.folder }), h('span', { class: 'tx' }, path));
 
-    const color = t.error ? 'var(--k-red)' : STATUS_COLOR[t.status];
     const chips = h('div', { class: 'chips' },
       t.model ? h('span', { class: 'chip model' }, h('span', { html: ICONS.bot }), t.model) : null,
       t.effort ? h('span', { class: 'chip' }, t.effort) : null,
@@ -176,65 +173,129 @@
         '打开', h('span', { html: ICONS.external })));
 
     return h('div', { class: 'card' + (t.error ? ' err' : ''), role: 'button', tabindex: '0', title: t.title, onclick: () => openTask(t),
-      onkeydown: (e) => { if (e.key === 'Enter') openTask(t); } },
+      onkeydown: (e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openTask(t); } } },
       crumb,
-      h('div', { class: 'trow' }, h('span', { class: 'si', style: 'color:' + color, html: ICONS[t.status === 'review' ? 'review' : t.status] }), h('div', { class: 'title' }, t.title)),
-      chips, errbox, meta, actions);
+      h('div', { class: 'title' }, t.title), chips, errbox, meta, actions);
   }
 
-  function renderColumn(col, tasks) {
+  function createColumn(col) {
+    const count = h('span', { class: 'cnt' });
+    const icon = () => h('span', { class: 'status', html: ICONS[col.icon] });
+    const seen = col.key === 'review'
+      ? h('button', { class: 'icobtn', title: '全部标记为已查看', onclick: () => markSeen({ all: true }), html: ICONS.check })
+      : null;
+    const range = col.key === 'done'
+      ? h('select', { title: '时间范围', onchange: (e) => {
+        ui.range = Number(e.target.value);
+        store.set('range', ui.range);
+        render();
+      } }, RANGES.map(([v, l]) => h('option', { value: String(v), selected: v === ui.range }, l)))
+      : null;
+    const toggle = h('button', { class: 'icobtn', html: ICONS.collapse, onclick: () => {
+      if (!ui.collapsed.delete(col.key)) ui.collapsed.add(col.key);
+      store.set('collapsed', [...ui.collapsed]);
+      render();
+    } });
+    const head = h('div', { class: 'col-head' }, icon(), h('span', { class: 'name' }, col.name),
+      count, h('span', { class: 'sp' }), seen, range, toggle);
+    const body = h('div', { class: 'col-body', 'data-col': col.key });
+    const section = h('section', { class: 'col', 'data-key': col.key, 'aria-label': col.name,
+      style: '--status:' + STATUS_COLOR[col.key] }, head, body);
+    $('#board').append(section);
+    return { section, body, toggle, count, seen, icon, cards: new Map() };
+  }
+
+  function sameCard(a, b) {
+    return a.title === b.title && a.project === b.project && a.workspace === b.workspace &&
+      a.model === b.model && a.effort === b.effort && a.error === b.error &&
+      a.tags.length === b.tags.length && a.tags.every((tag, i) => tag === b.tags[i]);
+  }
+
+  function updateColumn(col, tasks) {
+    const view = columns.get(col.key);
+    const { section, body, toggle, count, seen, cards } = view;
     const collapsed = ui.collapsed.has(col.key);
-    const head = h('div', { class: 'col-head' },
-      h('span', { style: 'color:' + STATUS_COLOR[col.key], html: ICONS[col.icon] }),
-      h('span', { class: 'name' }, col.name),
-      h('span', { class: 'cnt' }, String(tasks.length)),
-      h('span', { class: 'sp' }),
-      col.key === 'review' && tasks.length
-        ? h('button', { class: 'icobtn', title: '全部标记为已查看', onclick: () => markSeen({ all: true }), html: ICONS.check })
-        : null,
-      col.key === 'done'
-        ? h('select', { title: '时间范围', onchange: (e) => { ui.range = Number(e.target.value); store.set('range', ui.range); render(true); } },
-          RANGES.map(([v, l]) => h('option', { value: String(v), selected: v === ui.range }, l)))
-        : null,
-      h('button', { class: 'icobtn', title: collapsed ? '展开' : '收起', onclick: () => {
-        if (collapsed) ui.collapsed.delete(col.key); else ui.collapsed.add(col.key);
-        store.set('collapsed', [...ui.collapsed]); render(true);
-      }, html: ICONS.collapse }));
+    if (view.collapsed !== collapsed) {
+      view.collapsed = collapsed;
+      section.classList.toggle('collapsed', collapsed);
+      toggle.title = collapsed ? '展开' : '收起';
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+    }
+    if (count.textContent !== String(tasks.length)) count.textContent = String(tasks.length);
+    if (seen && seen.hidden !== !tasks.length) seen.hidden = !tasks.length;
+    if (collapsed) return;
+    if (!tasks.length) {
+      const message = ui.q.trim() ? ['没有匹配的任务', '请尝试其他关键词'] : col.empty;
+      if (view.empty !== message[0]) {
+        cards.clear();
+        view.empty = message[0];
+        body.replaceChildren(h('div', { class: 'empty' }, view.icon(),
+          h('div', { class: 't' }, message[0]), h('div', { class: 'd' }, message[1])));
+      }
+      return;
+    }
+    if (view.empty) { body.replaceChildren(); view.empty = null; }
 
-    const body = h('div', { class: 'col-body', 'data-col': col.key },
-      tasks.length
-        ? tasks.map(renderCard)
-        : h('div', { class: 'empty' }, h('span', { style: 'color:' + STATUS_COLOR[col.key], html: ICONS[col.icon].replace(/width="13" height="13"/, 'width="26" height="26"') }),
-          h('div', { class: 't' }, col.empty[0]), h('div', { class: 'd' }, col.empty[1])));
-    return h('section', { class: 'col' + (collapsed ? ' collapsed' : ''), 'data-key': col.key }, head, body);
+    // 先移除离开的卡片，避免一张卡片移走时重排所有后续节点。
+    const ids = new Set(tasks.map(t => t.id));
+    for (const [id, card] of cards) {
+      if (!ids.has(id)) { card.node.remove(); cards.delete(id); }
+    }
+    let cursor = body.firstChild;
+    for (const t of tasks) {
+      let card = cards.get(t.id);
+      if (!card || !sameCard(card.task, t)) {
+        const node = renderCard(t);
+        if (card) {
+          if (cursor === card.node) cursor = node;
+          card.node.replaceWith(node);
+        }
+        card = { task: t, node, meta: node.querySelector('.meta') };
+        cards.set(t.id, card);
+      } else {
+        const duration = dur(t.durationMs);
+        const age = ago(t.updateTime);
+        if (card.meta.firstChild.textContent !== duration) card.meta.firstChild.textContent = duration;
+        if (card.meta.lastChild.textContent !== age) card.meta.lastChild.textContent = age;
+      }
+      if (cursor !== card.node) body.insertBefore(card.node, cursor);
+      cursor = card.node.nextSibling;
+    }
   }
 
-  function render(force) {
-    const tasks = visibleTasks();
-    const key = JSON.stringify([tasks.map((t) => [t.id, t.status, t.title, t.updateTime, t.error, t.model, Math.floor(data.now / 60000)]), [...ui.collapsed], ui.range]);
-    if (!force && key === lastKey) return;
-    lastKey = key;
-
-    const scroll = {};
-    document.querySelectorAll('.col-body').forEach((el) => { scroll[el.dataset.col] = el.scrollTop; });
+  function render() {
     const src = $('#source');
-    src.hidden = data.source === 'ls';
-    src.textContent = data.source === 'ls' ? '' : (data.source === 'db' ? '离线数据（未连接语言服务）' : '无法读取会话');
-    src.title = data.sourceError || '';
-    const board = $('#board');
-    board.replaceChildren(...COLUMNS.map((c) => renderColumn(c, tasks.filter((t) => t.status === c.key))));
-    document.querySelectorAll('.col-body').forEach((el) => { el.scrollTop = scroll[el.dataset.col] || 0; });
+    const message = data.source === 'ls' ? '' : (data.source === 'db' ? '离线数据' : '无法读取会话');
+    if (src.textContent !== message) {
+      src.hidden = !message;
+      src.textContent = message;
+    }
+    if (src.title !== (data.sourceError || '')) src.title = data.sourceError || '';
+    const groups = groupedTasks();
+    for (const col of COLUMNS) updateColumn(col, groups.get(col.key));
   }
 
+  let timer;
+  let polling = false;
   async function poll() {
-    if (document.hidden) return;
+    clearTimeout(timer);
+    if (document.hidden || polling) return;
+    polling = true;
+    const version = revision;
     try {
       const res = await api('/api/tasks');
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      data = await res.json();
-      render(false);
+      const next = await res.json();
+      if (pendingSeen || version !== revision) return;
+      data = next;
+      render();
     } catch (err) {
-      console.error('[kanban] poll failed', err);
+      data.source = 'none';
+      data.sourceError = String(err);
+      render();
+    } finally {
+      polling = false;
+      if (!document.hidden) timer = setTimeout(poll, 3000);
     }
   }
 
@@ -249,11 +310,15 @@
     }));
   }
 
-  $('#search').addEventListener('input', (e) => { ui.q = e.target.value; render(true); });
+  let searchFrame;
+  $('#search').addEventListener('input', (e) => {
+    ui.q = e.target.value;
+    cancelAnimationFrame(searchFrame);
+    searchFrame = requestAnimationFrame(render);
+  });
   document.addEventListener('visibilitychange', poll);
 
   renderWidths();
-  render(true);
+  for (const col of COLUMNS) columns.set(col.key, createColumn(col));
   poll();
-  setInterval(poll, 3000);
 })();
